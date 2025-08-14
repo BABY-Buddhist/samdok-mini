@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>삼독사냥터 - 과녁 사냥 (탐·진·치)</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,'Noto Sans KR',sans-serif;background:#fbfbff;color:#111}
+  .wrap{max-width:760px;margin:20px auto;padding:12px}
+  h1{font-size:20px;margin:0 0 10px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .bar{position:relative;height:14px;border:1px solid #0002;border-radius:999px;overflow:hidden;background:#fff;min-width:180px}
+  .fill{height:100%}
+  .fill.good{background:linear-gradient(90deg,#8af0b1,#2ecc71)}
+  .fill.bad{background:linear-gradient(90deg,#ffb0b0,#e74c3c)}
+  .label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;pointer-events:none;opacity:.75}
+  .hud{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:10px; background:#f1f3ff; border:1px solid #0001; border-radius:12px}
+  .btn{padding:8px 12px; border:1px solid #0002; background:#fff; cursor:pointer; border-radius:10px}
+
+  /* 보드 */
+  #board{
+    position:relative; margin-top:12px;
+    width:640px; height:360px;
+    max-width:96vw; max-height:54vw;
+    border:3px solid #4b63c5; background:#eef5ff;
+    overflow:hidden; touch-action:none; user-select:none
+  }
+
+  /* 과녁(탐/진/치) — 글자 중앙 고정 */
+  .target{
+    position:absolute; width:48px; height:48px;
+    border-radius:50%;
+    display:flex; align-items:center; justify-content:center;
+    font-weight:900; font-size:20px; line-height:1;
+    border:2px solid #0003; box-shadow:0 1px 0 #fff inset;
+    user-select:none; white-space:nowrap; overflow:hidden;
+    will-change: transform,left,top;
+  }
+  .t-tam{background:#ffe3b3}   /* 탐 */
+  .t-jin{background:#ffd0d6}   /* 진 */
+  .t-chi{background:#d9e4ff}   /* 치 */
+
+  .aim{position:absolute; pointer-events:none; transform:translate(-50%,-50%); font-size:18px}
+
+  #overlay{position:absolute; inset:0; display:none; align-items:center; justify-content:center; background:linear-gradient(180deg,rgba(255,255,255,.4),rgba(255,255,255,.8));}
+  .panel{background:#fff; border:1px solid #0002; border-radius:16px; padding:16px; width:min(420px,90%); text-align:center}
+  .msg{font-size:18px; margin-bottom:10px}
+  .muted{font-size:12px; opacity:.7}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🎯 삼독사냥터 — 활쏘기 과녁판 (탐·진·치)</h1>
+  <div class="hud">
+    <div class="row">
+      <div class="bar" style="width:220px">
+        <div id="merit" class="fill good" style="width:0%"></div>
+        <div class="label">덕 게이지</div>
+      </div>
+      <strong id="meritPct">0%</strong>
+    </div>
+    <div class="row">
+      <div class="bar" style="width:220px">
+        <div id="karma" class="fill bad" style="width:0%"></div>
+        <div class="label">업보 게이지</div>
+      </div>
+      <strong id="karmaPct">0%</strong>
+    </div>
+    <button id="reset" class="btn">다시하기</button>
+  </div>
+
+  <div id="board" aria-label="과녁판">
+    <div id="overlay">
+      <div class="panel">
+        <div id="result" class="msg">시작해볼까요?</div>
+        <div class="muted">조작: 클릭/터치 = 발사 (맞추면 덕 +25%, 빗나가면 업보 +20%)</div>
+        <div style="margin-top:10px">
+          <button id="start" class="btn">시작</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <p class="muted">타겟 이동: <b>탐</b>·<b>진</b> = 좌우, <b>치</b> = 상하 (자동 이동 + 간헐적 방향전환)</p>
+</div>
+
+<script>
+(function(){
+  const board = document.getElementById('board');
+  const overlay = document.getElementById('overlay');
+  const resultEl = document.getElementById('result');
+  const startBtn = document.getElementById('start');
+  const resetBtn = document.getElementById('reset');
+  const meritFill = document.getElementById('merit');
+  const karmaFill = document.getElementById('karma');
+  const meritPct = document.getElementById('meritPct');
+  const karmaPct = document.getElementById('karmaPct');
+
+  let running = false;
+  let targets = [];
+  let raf = 0;
+  let merit = 0;   // 덕 %
+  let karma = 0;   // 업보 %
+  const R = 24;          // 반지름
+  const SPD = 180;       // 속도(px/s)
+  const TURN_MS = 1400;  // 방향 전환 주기(ms)
+
+  if(board.clientHeight < 50){ board.style.height = '360px'; }
+
+  function clamp01(x){ return Math.max(0, Math.min(100, x)); }
+  function setPct(el, n){ el.style.width = clamp01(n) + '%'; }
+  function updateGauges(){
+    setPct(meritFill, merit); setPct(karmaFill, karma);
+    meritPct.textContent = Math.round(clamp01(merit)) + '%';
+    karmaPct.textContent = Math.round(clamp01(karma)) + '%';
+  }
+
+  // ★ 엔딩 시 자동 리셋: 게이지 0%로 즉시 초기화 + 다음 판 준비
+  function endGame(success){
+    running = false;
+    cancelAnimationFrame(raf);
+    resultEl.textContent = success ? '삼독이 소멸했습니다 🏹🪷' : '삼독이 더욱 날뛰고 있습니다 😈';
+    overlay.style.display = 'flex';
+    // 게이지 자동 리셋
+    merit = 0; karma = 0; updateGauges();
+    // 다음 판을 위해 타겟 위치/속도 리셋
+    reinitTargets();
+  }
+
+  function resetAll(){
+    merit = 0; karma = 0; updateGauges();
+    overlay.style.display = 'flex';
+    resultEl.textContent = '시작해볼까요?';
+    // 타겟 DOM도 새로 구성
+    targets.forEach(t => t.el.remove());
+    targets = [];
+    makeTargets();
+    drawImmediate();
+  }
+
+  function start(){
+    overlay.style.display = 'none';
+    running = true;
+    last = performance.now();
+    lastTurn = last;
+    loop();
+  }
+
+  // 타겟 생성: 텍스트는 '탐', '진', '치'만 표시
+  function makeTargets(){
+    const labels = [
+      {text:'탐', cls:'t-tam', dir:'h'},
+      {text:'진', cls:'t-jin', dir:'h'},
+      {text:'치', cls:'t-chi', dir:'v'},
+    ];
+    const rect = board.getBoundingClientRect();
+    labels.forEach((L)=>{
+      const el = document.createElement('div');
+      el.className = 'target ' + L.cls;
+      el.textContent = L.text;
+      board.appendChild(el);
+      const t = {
+        el, dir:L.dir,
+        x: R + Math.random()*(rect.width - 2*R),
+        y: R + Math.random()*(rect.height - 2*R),
+        vx: (L.dir==='h' ? (Math.random()<.5?-1:1) * (SPD*(.9 + Math.random()*0.4)) : 0),
+        vy: (L.dir==='v' ? (Math.random()<.5?-1:1) * (SPD*(.9 + Math.random()*0.4)) : 0),
+      };
+      targets.push(t);
+      el.style.width = el.style.height = (R*2)+'px';
+      el.style.left = (t.x - R) + 'px';
+      el.style.top  = (t.y - R) + 'px';
+      el.style.fontSize = '20px'; // 글자 튀어나감 방지
+    });
+  }
+
+  // 다음 판을 위해 기존 타겟 재초기화(위치/속도만 갱신)
+  function reinitTargets(){
+    const rect = board.getBoundingClientRect();
+    targets.forEach((t)=>{
+      t.x = R + Math.random()*(rect.width - 2*R);
+      t.y = R + Math.random()*(rect.height - 2*R);
+      if(t.dir==='h'){
+        t.vx = (Math.random()<.5?-1:1) * (SPD*(.9 + Math.random()*0.4));
+        t.vy = 0;
+      }else{
+        t.vy = (Math.random()<.5?-1:1) * (SPD*(.9 + Math.random()*0.4));
+        t.vx = 0;
+      }
+    });
+    drawImmediate();
+  }
+
+  // 발사
+  board.addEventListener('pointerdown', (e)=>{
+    if(!running) return;
+    const rect = board.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+
+    const aim = document.createElement('div');
+    aim.className = 'aim';
+    aim.textContent = '🎯';
+    aim.style.left = px + 'px';
+    aim.style.top = py + 'px';
+    board.appendChild(aim);
+    setTimeout(()=>aim.remove(), 220);
+
+    let hit = false;
+    for(const t of targets){
+      const dx = px - t.x, dy = py - t.y;
+      if(Math.hypot(dx,dy) <= R){
+        hit = true;
+        merit = Math.min(100, merit + 25);
+        t.el.style.transform = 'scale(0.9)';
+        t.el.style.filter = 'brightness(1.2)';
+        setTimeout(()=>{ t.el.style.transform=''; t.el.style.filter=''; },120);
+        // 랜덤 점프
+        t.x = Math.min(rect.width - R, Math.max(R, t.x + (Math.random()<.5?-1:1)*R*1.6));
+        t.y = Math.min(rect.height - R, Math.max(R, t.y + (Math.random()<.5?-1:1)*R*1.6));
+        break;
+      }
+    }
+    if(!hit){ karma = Math.min(100, karma + 20); }
+    updateGauges();
+    if(merit >= 100){ endGame(true); }
+    else if(karma >= 100){ endGame(false); }
+  });
+
+  // 이동 루프 (+ 주기적 방향전환)
+  let last = 0, lastTurn = 0;
+  function loop(now){
+    raf = requestAnimationFrame(loop);
+    const rect = board.getBoundingClientRect();
+    const tnow = (now??performance.now());
+    const dt = (tnow - last) / 1000; last = tnow;
+
+    if(tnow - lastTurn > TURN_MS){
+      lastTurn = tnow;
+      for(const t of targets){
+        if(t.vx){ t.vx *= (Math.random()<.5 ? -1 : 1); }
+        if(t.vy){ t.vy *= (Math.random()<.5 ? -1 : 1); }
+      }
+    }
+
+    for(const t of targets){
+      t.x += (t.vx||0) * dt;
+      t.y += (t.vy||0) * dt;
+
+      // 벽 반사
+      if(t.x < R){ t.x = R; if(t.vx) t.vx = Math.abs(t.vx); }
+      if(t.x > rect.width - R){ t.x = rect.width - R; if(t.vx) t.vx = -Math.abs(t.vx); }
+      if(t.y < R){ t.y = R; if(t.vy) t.vy = Math.abs(t.vy); }
+      if(t.y > rect.height - R){ t.y = rect.height - R; if(t.vy) t.vy = -Math.abs(t.vy); }
+
+      t.el.style.left = (t.x - R) + 'px';
+      t.el.style.top  = (t.y - R) + 'px';
+    }
+  }
+  function drawImmediate(){
+    targets.forEach(t=>{
+      t.el.style.left = (t.x - R) + 'px';
+      t.el.style.top  = (t.y - R) + 'px';
+    });
+  }
+
+  resetBtn.addEventListener('click', resetAll);
+  startBtn.addEventListener('click', start);
+
+  // 초기화 & 자동 시작
+  makeTargets();
+  updateGauges();
+  overlay.style.display = 'flex';
+  setTimeout(()=>{ if(!running) start(); }, 200);
+})();
+</script>
+</body>
+</html>
